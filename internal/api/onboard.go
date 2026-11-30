@@ -70,7 +70,7 @@ func (h *OnboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	certPEM, keyPEM, err := h.ca.IssueCert(u.Username)
+	certPEM, keyPEM, err := h.ca.IssueCert(u.Username, u.ID)
 	if err != nil {
 		l().Errorw("cert issuance failed", "error", err, "username", u.Username)
 		writeError(w, http.StatusInternalServerError, "certificate generation failed")

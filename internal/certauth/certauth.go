@@ -12,10 +12,30 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
+
+// userURN prefixes the URI SAN that binds a client certificate to the store
+// user it was issued to. The value is the user's ID, which is new each time a
+// user is created, so a certificate issued to a user who was deleted no longer
+// authenticates as a later user of the same name.
+const userURN = "swarmcli:user:"
+
+// UserID returns the user ID a certificate was issued to, and false for a
+// certificate that carries none: one the bootstrap signed, or one issued
+// before certificates were bound to their user.
+func UserID(cert *x509.Certificate) (string, bool) {
+	for _, u := range cert.URIs {
+		if u.Scheme == "urn" && strings.HasPrefix(u.Opaque, userURN) {
+			return strings.TrimPrefix(u.Opaque, userURN), true
+		}
+	}
+	return "", false
+}
 
 // CA signs client certificates using a loaded certificate authority keypair.
 type CA struct {
@@ -75,9 +95,9 @@ func LoadCA(certPath, keyPath string) (*CA, error) {
 }
 
 // IssueCert generates an ECDSA P-256 keypair and signs a client certificate
-// with the given username as the Subject CN. The returned PEM data is
-// ready for use with Docker CLI contexts.
-func (ca *CA) IssueCert(username string) (certPEM, keyPEM []byte, err error) {
+// with the given username as the Subject CN, bound to userID (see UserID). The
+// returned PEM data is ready for use with Docker CLI contexts.
+func (ca *CA) IssueCert(username, userID string) (certPEM, keyPEM []byte, err error) {
 	ca.mu.Lock()
 	ca.serial.Add(ca.serial, big.NewInt(1))
 	serial := new(big.Int).Set(ca.serial)
@@ -95,6 +115,7 @@ func (ca *CA) IssueCert(username string) (certPEM, keyPEM []byte, err error) {
 		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
+		URIs:         []*url.URL{{Scheme: "urn", Opaque: userURN + userID}},
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)

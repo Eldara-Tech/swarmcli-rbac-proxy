@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"net/http"
 
+	"swarm-rbac-proxy/internal/certauth"
 	"swarm-rbac-proxy/internal/store"
 )
 
@@ -33,7 +34,8 @@ func MarkInternalRequest(next http.Handler) http.Handler {
 
 // RequireClientCert returns middleware that extracts a username from the
 // TLS client certificate, looks it up in the store, and rejects the
-// request if the user is not found or not enabled.
+// request if the user is not found, not enabled, or not the user the
+// certificate was issued to.
 //
 // If s is nil, the handler is returned unchanged (no auth).
 func RequireClientCert(s store.UserStore, next http.Handler) http.Handler {
@@ -64,6 +66,13 @@ func RequireClientCert(s store.UserStore, next http.Handler) http.Handler {
 		if !user.Enabled {
 			l().Warnw("disabled user", "username", username)
 			writeError(w, http.StatusForbidden, "user disabled")
+			return
+		}
+		// Deleting a user is how a certificate is revoked, so one issued to an
+		// earlier user of this name must not authenticate as the new one.
+		if id, ok := certauth.UserID(cert); ok && id != user.ID {
+			l().Warnw("certificate issued to an earlier user of this name", "username", username)
+			writeError(w, http.StatusForbidden, "certificate no longer valid")
 			return
 		}
 

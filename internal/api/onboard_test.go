@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +80,26 @@ func TestOnboardHandler_HappyPath(t *testing.T) {
 			t.Fatalf("tar read: %v", err)
 		}
 		found[hdr.Name] = true
+
+		if hdr.Name == "tls/docker/cert.pem" {
+			// Bound to the user it was issued to, so a later alice is not her.
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("read cert.pem: %v", err)
+			}
+			block, _ := pem.Decode(raw)
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				t.Fatalf("parse cert.pem: %v", err)
+			}
+			u, err := s.GetUserByUsername(context.Background(), "alice")
+			if err != nil {
+				t.Fatalf("GetUserByUsername: %v", err)
+			}
+			if id, ok := certauth.UserID(cert); !ok || id != u.ID {
+				t.Errorf("cert UserID = %q, %v; want %q", id, ok, u.ID)
+			}
+		}
 
 		if hdr.Name == "meta.json" {
 			var meta contextMeta

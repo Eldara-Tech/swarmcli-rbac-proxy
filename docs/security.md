@@ -23,7 +23,7 @@ The proxy does **not** protect against:
 
 ### mTLS client certificates
 
-The primary authentication mechanism. When `PROXY_TLS_CLIENT_CA` is set, the external listener requires a valid client certificate signed by the configured CA. The proxy extracts the username from the certificate (SAN email if present, otherwise Subject CN) and looks it up in the user store. Disabled users are rejected with `403`.
+The primary authentication mechanism. When `PROXY_TLS_CLIENT_CA` is set, the external listener requires a valid client certificate signed by the configured CA. The proxy extracts the username from the certificate (SAN email if present, otherwise Subject CN) and looks it up in the user store. Disabled users are rejected with `403`, and so is a certificate the proxy issued to an earlier user of the same name (see [Certificate lifecycle](#certificate-lifecycle)).
 
 ### Bearer token (management API)
 
@@ -75,7 +75,8 @@ admin included — is in
 - **CA validity**: 10 years (when auto-generated via `GenerateCA`).
 - **Client cert validity**: 1 year from issuance.
 - **Private key handling**: client private keys are generated in memory and returned in the API response. They are **never stored** on the server. If lost, the admin must delete the user and create a new one.
-- **No revocation**: there is no CRL or OCSP. To revoke access, delete the user from the store — the proxy rejects certificates whose CN/email does not match an enabled user.
+- **No revocation**: there is no CRL or OCSP. To revoke access, disable or delete the user — the proxy rejects certificates whose CN/email does not match an enabled user.
+- **Bound to the user**: a certificate the proxy issues at onboarding carries the ID of the user it was issued to, as a `urn:swarmcli:user:<id>` URI SAN, and every user gets a new ID when created. So deleting a user and creating one of the same name does not bring the old certificate back: it is rejected with `403 certificate no longer valid`. Backup and restore keep IDs, so a restore keeps certificates working. A certificate without the URI still matches on name alone: the bootstrap-signed seed admin's, and any issued before this check existed.
 
 ## Onboarding token security
 
