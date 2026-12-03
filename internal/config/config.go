@@ -46,6 +46,8 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 		*d = Duration(parsed)
 	case float64:
 		*d = Duration(int64(x))
+	case nil:
+		// JSON null leaves the value unchanged, as it did for time.Duration.
 	default:
 		return fmt.Errorf("duration must be a string like \"30s\" or a nanosecond number, got %T", v)
 	}

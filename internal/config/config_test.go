@@ -370,6 +370,19 @@ func TestLoad_JSONDurations(t *testing.T) {
 			t.Errorf("DatabaseConnectTimeout = %s, want 5s", cfg.DatabaseConnectTimeout)
 		}
 	})
+	t.Run("null keeps the default", func(t *testing.T) {
+		p := writeJSON(t, `{"onboarding_token_ttl": null, "database_connect_timeout": null}`)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.OnboardingTokenTTL != DefaultOnboardingTokenTTL {
+			t.Errorf("OnboardingTokenTTL = %s, want %s (default)", cfg.OnboardingTokenTTL, DefaultOnboardingTokenTTL)
+		}
+		if cfg.DatabaseConnectTimeout != DefaultDatabaseConnectTimeout {
+			t.Errorf("DatabaseConnectTimeout = %s, want %s (default)", cfg.DatabaseConnectTimeout, DefaultDatabaseConnectTimeout)
+		}
+	})
 	t.Run("invalid duration string is rejected", func(t *testing.T) {
 		p := writeJSON(t, `{"database_connect_timeout": "not-a-duration"}`)
 		if _, err := Load(p); err == nil {
