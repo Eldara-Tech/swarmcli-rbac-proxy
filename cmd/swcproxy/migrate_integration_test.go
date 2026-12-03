@@ -68,6 +68,17 @@ func TestCLIMigrate_SqliteToPostgres(t *testing.T) {
 	seedUsers(t, src, "admin", "bob") // bob (index 1) gets onboarding token "tok-bob"
 	seedRoleBinding(t, src, "deployer", "bob")
 
+	ctx := context.Background()
+	srcStore, err := store.NewSQLiteStore(ctx, src)
+	if err != nil {
+		t.Fatalf("open source: %v", err)
+	}
+	srcUsers, err := srcStore.ListUsers(ctx)
+	srcStore.Close()
+	if err != nil {
+		t.Fatalf("list source users: %v", err)
+	}
+
 	stdout, stderr, code := runCLI(t, map[string]string{"PROXY_ENV": "dev"}, "",
 		"migrate", "--sqlite", src, "--postgres", pgURL)
 	if code != 0 {
@@ -86,6 +97,17 @@ func TestCLIMigrate_SqliteToPostgres(t *testing.T) {
 	}
 	if bob == nil {
 		t.Fatal("bob not migrated")
+	}
+	// Client certificates are bound to the user ID, so a changed ID would lock
+	// every onboarded user out after the cut-over.
+	ids := map[string]string{}
+	for _, u := range data.Users {
+		ids[u.Username] = u.ID
+	}
+	for _, u := range srcUsers {
+		if ids[u.Username] != u.ID {
+			t.Errorf("%s ID = %q, want %q (not preserved)", u.Username, ids[u.Username], u.ID)
+		}
 	}
 	if bob.OnboardToken != "tok-bob" {
 		t.Errorf("bob onboard token = %q, want tok-bob (token columns not copied)", bob.OnboardToken)
