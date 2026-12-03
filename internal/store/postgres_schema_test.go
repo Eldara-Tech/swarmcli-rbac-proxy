@@ -15,7 +15,7 @@ import (
 // unchanged version would never reach a database that is already there. This
 // guards against forgetting the bump; it cannot stop a rewritten hash.
 var pgSchemaDDLHashes = map[int]string{
-	1: "de7af477df872210c98b8fe8abc74d759fc74ec3aa0023128954aefa18d20cd9",
+	1: "8c2678904d7e89eb370876499cd8977f056b209e0b8aa4126500dceb1cb0be65",
 }
 
 func TestPgSchemaVersionTracksDDL(t *testing.T) {

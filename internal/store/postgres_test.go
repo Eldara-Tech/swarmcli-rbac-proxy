@@ -176,9 +176,10 @@ func TestPostgresStore_RowOnlyRoleOpensWithoutDDL(t *testing.T) {
 	}
 	defer ro.Close()
 
-	// The premise: this role cannot run the schema's DDL.
-	if _, err := ro.pool.Exec(ctx, pgSchemaDDL[0]); err == nil {
-		t.Fatal("row-only role ran CREATE TABLE; the test proves nothing")
+	// The premise: this role cannot run the schema's DDL. An ALTER, because
+	// before PostgreSQL 15 anyone may CREATE in the public schema.
+	if _, err := ro.pool.Exec(ctx, pgMigrations[0]); err == nil {
+		t.Fatal("row-only role ran ALTER TABLE; the test proves nothing")
 	}
 	if err := ro.CreateUser(ctx, &User{Username: "rowonly-user"}); err != nil {
 		t.Fatalf("CreateUser as a row-only role: %v", err)
@@ -203,6 +204,31 @@ func waitForLockWaiter(t *testing.T, s *PostgresStore, locktype string) {
 		}
 	}
 	t.Fatalf("no session started waiting on a %s lock", locktype)
+}
+
+// TestPostgresStore_CurrentOpenTakesNoLock: opening a database already at
+// pgSchemaVersion must not wait on pgSchemaLock, which a newer binary's
+// upgrade may be holding.
+func TestPostgresStore_CurrentOpenTakesNoLock(t *testing.T) {
+	s := newTestPostgresStore(t)
+	ctx := context.Background()
+	holder, err := s.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := holder.Hijack()
+	defer func() { _ = lock.Close(ctx) }()
+	if _, err := lock.Exec(ctx, pgSchemaLock); err != nil {
+		t.Fatal(err)
+	}
+
+	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cur, err := NewPostgresStore(openCtx, pgTestURL(t))
+	if err != nil {
+		t.Fatalf("open while another session holds the schema lock: %v", err)
+	}
+	cur.Close()
 }
 
 // TestPostgresStore_WaiterRereadsVersionUnderLock: an open that found the

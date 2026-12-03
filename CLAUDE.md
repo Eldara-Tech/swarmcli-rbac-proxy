@@ -34,8 +34,9 @@ docker build -t swarmcli-rbac-proxy .   # container image
 docker stack deploy -c stack.yml rbac  # deploy to Swarm
 
 # Integration tests (requires PostgreSQL)
+# -p 1: the packages share one database, and the store tests drop its tables
 TEST_DATABASE_URL=postgres://user:pass@localhost:5432/testdb?sslmode=disable \
-  go test -race -tags=integration ./...
+  go test -race -tags=integration -p 1 ./...
 ```
 
 **On macOS, `go test ./internal/api` fails with `bind: invalid argument`** — on

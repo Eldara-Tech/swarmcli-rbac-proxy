@@ -45,22 +45,26 @@ const pgAuditSchema = `CREATE TABLE IF NOT EXISTS audit_log (
 
 const pgAuditIndex = `CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);`
 
-const pgRBACSchema = `CREATE TABLE IF NOT EXISTS roles (
+// pgRBACSchema is one statement per entry: ensurePgSchema relies on each one
+// committing on its own, and a multi-statement string runs as one transaction.
+var pgRBACSchema = []string{
+	`CREATE TABLE IF NOT EXISTS roles (
     id         UUID PRIMARY KEY,
     name       TEXT NOT NULL UNIQUE,
     rules      JSONB NOT NULL DEFAULT '[]',
     builtin    BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS role_bindings (
+);`,
+	`CREATE TABLE IF NOT EXISTS role_bindings (
     id         UUID PRIMARY KEY,
     username   TEXT NOT NULL,
     role_name  TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(username, role_name)
-);
-CREATE INDEX IF NOT EXISTS idx_role_bindings_username ON role_bindings(username);`
+);`,
+	`CREATE INDEX IF NOT EXISTS idx_role_bindings_username ON role_bindings(username);`,
+}
 
 var pgMigrations = []string{
 	`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'`,
@@ -81,10 +85,10 @@ const pgSchemaVersionTable = `CREATE TABLE IF NOT EXISTS rbac_proxy_schema_versi
     applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );`
 
-// pgSchemaDDL builds the schema in order. Every statement is idempotent, so a
-// database at any earlier version, including one from before versioning, runs
-// all of it.
-var pgSchemaDDL = append(append([]string{schema}, pgMigrations...), pgAuditSchema, pgAuditIndex, pgRBACSchema)
+// pgSchemaDDL builds the schema in order, one statement per entry. Every
+// statement is idempotent, so a database at any earlier version, including one
+// from before versioning, runs all of it.
+var pgSchemaDDL = append(append(append([]string{schema}, pgMigrations...), pgAuditSchema, pgAuditIndex), pgRBACSchema...)
 
 // pgSchemaLock serialises schema upgrades across processes.
 const pgSchemaLock = `SELECT pg_advisory_lock(hashtext('swarm-rbac-proxy.schema'))`
@@ -126,7 +130,8 @@ func NewPostgresStore(ctx context.Context, connString string) (*PostgresStore, e
 }
 
 // ensurePgSchema brings the database to pgSchemaVersion. At that version it
-// only reads the version. Otherwise it takes pgSchemaLock, so that processes
+// only reads the version, taking no lock, so an up-to-date open never waits
+// behind another process's upgrade. Otherwise it takes pgSchemaLock, so that processes
 // opening the same database at once (the proxy, a `swcproxy` call, a bootstrap
 // check) upgrade it once, and runs the DDL one statement at a time. Each
 // statement commits on its own, so no table lock spans two of them and none
@@ -142,8 +147,8 @@ func ensurePgSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	// The lock is the session's: closing the connection, rather than returning
-	// it to the pool, releases it on every path.
+	// The lock belongs to the session, so the connection is closed rather than
+	// returned to the pool, where the lock would outlive this call.
 	c := pc.Hijack()
 	defer func() { _ = c.Close(ctx) }()
 	if _, err := c.Exec(ctx, pgSchemaLock); err != nil {
