@@ -1,8 +1,9 @@
 # Migrating from SQLite to PostgreSQL
 
 The proxy defaults to an embedded SQLite store, which is fine for a single
-node. To run multiple proxy replicas, share state across a redeployment, or
-simply operate a managed database, move the store onto PostgreSQL.
+node. To share state across a redeployment, or simply operate a managed
+database, move the store onto PostgreSQL. The proxy still runs as a single
+replica on PostgreSQL: its last-admin guard is a lock inside the process.
 
 `swcproxy migrate` copies an existing SQLite database into PostgreSQL in one
 transaction. It is a **logical** copy built on the same export/import machinery
@@ -59,8 +60,12 @@ Not in the database, and therefore unaffected by migration:
   (`sslmode=disable` only on a trusted private network).
 - The `swcproxy` CLI, which ships in the proxy image. Run it inside the proxy
   container via `docker exec`.
-- A maintenance window. Run the migration while the proxy is stopped (or briefly
-  read-only) so no writes are lost between the export and the cut-over.
+- A maintenance window. The proxy keeps running on SQLite until the cut-over,
+  and nothing it writes after the migration reaches PostgreSQL. Make no user,
+  role or binding changes between the migration and the cut-over. Audit entries
+  recorded in that window stay in SQLite, and an onboarding token redeemed in
+  it can be redeemed once more on PostgreSQL until it expires, so keep the
+  window short.
 
 The destination schema is created automatically — point migrate at an empty
 database.
