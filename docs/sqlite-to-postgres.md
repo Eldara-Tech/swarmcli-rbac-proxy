@@ -68,7 +68,7 @@ Not in the database, and therefore unaffected by migration:
   window short.
 
 The destination schema is created automatically — point migrate at an empty
-database.
+database, with a role that can create tables (normally the database's owner).
 
 ## Steps
 
