@@ -771,6 +771,10 @@ func main() {
 		auditStore = ms
 		rbacStore = ms
 	case "postgres":
+		if cfg.BackupDir == "" {
+			l().Warnw("PROXY_BACKUP_DIR unset: the backup dir is derived from PROXY_DATABASE_PATH, which postgres does not use; set it to a persistent volume path",
+				"backup_dir", backup.DefaultDir(cfg))
+		}
 		if cfg.DatabaseURL == "" {
 			l().Fatalw("missing required config", "error", "database_url is required when store=postgres")
 		}

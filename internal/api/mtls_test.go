@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -186,6 +187,20 @@ func TestRequireClientCert_ACertificateForAnEarlierUserOfTheNameIsRefused(t *tes
 	}}
 	if code := serveAs(s, certFor(t, "u-1")); code != http.StatusForbidden {
 		t.Errorf("status = %d, want 403", code)
+	}
+}
+
+// unreachableUserStore fails every lookup the way a store with its database
+// down does.
+type unreachableUserStore struct{ mockUserStore }
+
+func (*unreachableUserStore) GetUserByUsername(context.Context, string) (*store.User, error) {
+	return nil, errors.New("dial tcp 10.0.0.5:5432: connect: connection refused")
+}
+
+func TestRequireClientCert_AnUnreachableStoreIsUnavailableNotForbidden(t *testing.T) {
+	if code := serveAs(&unreachableUserStore{}, certFor(t, "u-1")); code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", code)
 	}
 }
 

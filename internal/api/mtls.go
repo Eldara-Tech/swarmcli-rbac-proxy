@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"net/http"
 
 	"swarm-rbac-proxy/internal/certauth"
@@ -35,7 +36,8 @@ func MarkInternalRequest(next http.Handler) http.Handler {
 // RequireClientCert returns middleware that extracts a username from the
 // TLS client certificate, looks it up in the store, and rejects the
 // request if the user is not found, not enabled, or not the user the
-// certificate was issued to.
+// certificate was issued to. A store that cannot be read gets 503, not a 403
+// that would blame the user's certificate.
 //
 // If s is nil, the handler is returned unchanged (no auth).
 func RequireClientCert(s store.UserStore, next http.Handler) http.Handler {
@@ -58,6 +60,11 @@ func RequireClientCert(s store.UserStore, next http.Handler) http.Handler {
 		}
 
 		user, err := s.GetUserByUsername(r.Context(), username)
+		if err != nil && !errors.Is(err, store.ErrUserNotFound) {
+			l().Errorw("user store unavailable", "username", username, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "user store unavailable")
+			return
+		}
 		if err != nil {
 			l().Warnw("user lookup failed", "username", username, "error", err)
 			writeError(w, http.StatusForbidden, "unknown user")

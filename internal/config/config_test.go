@@ -459,6 +459,42 @@ func TestLoad_AdminTokenFile(t *testing.T) {
 	})
 }
 
+func TestLoad_DatabaseURLFile(t *testing.T) {
+	t.Run("reads the URL from file when env unset", func(t *testing.T) {
+		path := writeFile(t, "database-url", "postgres://proxy:secret@db:5432/rbac\n")
+		t.Setenv("PROXY_DATABASE_URL_FILE", path)
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DatabaseURL != "postgres://proxy:secret@db:5432/rbac" {
+			t.Errorf("DatabaseURL = %q, want the file's URL with the newline trimmed", cfg.DatabaseURL)
+		}
+	})
+
+	t.Run("env var takes precedence over file", func(t *testing.T) {
+		path := writeFile(t, "database-url", "postgres://from-file")
+		t.Setenv("PROXY_DATABASE_URL", "postgres://from-env")
+		t.Setenv("PROXY_DATABASE_URL_FILE", path)
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DatabaseURL != "postgres://from-env" {
+			t.Errorf("DatabaseURL = %q, want %q", cfg.DatabaseURL, "postgres://from-env")
+		}
+	})
+
+	t.Run("missing file returns error", func(t *testing.T) {
+		t.Setenv("PROXY_DATABASE_URL_FILE", "/nonexistent/database-url")
+		if _, err := Load(""); err == nil {
+			t.Fatal("expected error for missing PROXY_DATABASE_URL_FILE path")
+		}
+	})
+}
+
 func writeJSON(t *testing.T, content string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "config.json")
