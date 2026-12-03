@@ -65,4 +65,5 @@ jobs:
       - name: Integration tests
         env:
           TEST_DATABASE_URL: postgres://test:test@localhost:5432/testdb?sslmode=disable
-        run: go test -race -tags=integration ./...
+        # -p 1: the packages share one database, and each empties its tables.
+        run: go test -race -tags=integration -p 1 ./...
