@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func newTestPostgresStore(t *testing.T) *PostgresStore {
@@ -189,40 +191,47 @@ func TestPostgresStore_RowOnlyRoleOpensWithoutDDL(t *testing.T) {
 	}
 }
 
-// waitForLockWaiter blocks until some session waits on a lock of the given
-// pg_locks locktype, so a test can act while another open is parked there.
-func waitForLockWaiter(t *testing.T, s *PostgresStore, locktype string) {
+// waitFor polls countQuery until it returns a positive count, so a test can
+// act once another session has reached a known point.
+func waitFor(t *testing.T, s *PostgresStore, what, countQuery string, args ...any) {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		var n int
-		if err := s.pool.QueryRow(context.Background(),
-			`SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = $1`, locktype).Scan(&n); err != nil {
+		if err := s.pool.QueryRow(context.Background(), countQuery, args...).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n > 0 {
 			return
 		}
 	}
-	t.Fatalf("no session started waiting on a %s lock", locktype)
+	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestPostgresStore_CurrentOpenTakesNoLock: opening a database already at
-// pgSchemaVersion must not wait on pgSchemaLock, which a newer binary's
-// upgrade may be holding.
-func TestPostgresStore_CurrentOpenTakesNoLock(t *testing.T) {
-	s := newTestPostgresStore(t)
+// holdSchemaLock takes the schema upgrade lock on a connection of its own, as
+// another process upgrading would. Closing the connection releases it.
+func holdSchemaLock(t *testing.T, s *PostgresStore) *pgx.Conn {
+	t.Helper()
 	ctx := context.Background()
-	holder, err := s.pool.Acquire(ctx)
+	pc, err := s.pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lock := holder.Hijack()
-	defer func() { _ = lock.Close(ctx) }()
-	if _, err := lock.Exec(ctx, pgSchemaLock); err != nil {
+	lock := pc.Hijack()
+	t.Cleanup(func() { _ = lock.Close(ctx) })
+	if _, err := lock.Exec(ctx, `SELECT pg_advisory_lock(`+pgSchemaLockKey+`)`); err != nil {
 		t.Fatal(err)
 	}
+	return lock
+}
 
-	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+// TestPostgresStore_CurrentOpenTakesNoLock: opening a database already at
+// pgSchemaVersion must not wait for the schema lock, which a newer binary's
+// upgrade may be holding.
+func TestPostgresStore_CurrentOpenTakesNoLock(t *testing.T) {
+	s := newTestPostgresStore(t)
+	holdSchemaLock(t, s)
+
+	openCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cur, err := NewPostgresStore(openCtx, pgTestURL(t))
 	if err != nil {
@@ -231,8 +240,51 @@ func TestPostgresStore_CurrentOpenTakesNoLock(t *testing.T) {
 	cur.Close()
 }
 
+// TestPostgresStore_UpgradeNeverQueuesOnTheServer: an upgrade start that
+// finds the schema lock taken must not queue for it on the server. A queued
+// pg_advisory_lock outlives a process that gives up and exits before pgx's
+// cancel request goes out (the proxy does exactly that at its retry deadline);
+// the server then grants it the lock once free, and it holds the lock for a
+// session nobody uses. Seen through colima's port forwarding, which hides the
+// client's close from the server, as the next upgrade waiting for good.
+func TestPostgresStore_UpgradeNeverQueuesOnTheServer(t *testing.T) {
+	s := newTestPostgresStore(t)
+	ctx := context.Background()
+	holder := holdSchemaLock(t, s).PgConn().PID()
+	if _, err := s.pool.Exec(ctx, `DROP TABLE rbac_proxy_schema_version`); err != nil {
+		t.Fatal(err)
+	}
+
+	openCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	dbURL := pgTestURL(t)
+	opened := make(chan error, 1)
+	go func() {
+		st, err := NewPostgresStore(openCtx, dbURL)
+		if err == nil {
+			st.Close()
+		}
+		opened <- err
+	}()
+	waitFor(t, s, "the open to try for the schema lock",
+		`SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%swarm-rbac-proxy.schema%' AND pid NOT IN (pg_backend_pid(), $1)`, holder)
+	for range 10 {
+		var queued int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued > 0 {
+			t.Fatal("the open is queued on the server for the schema lock")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := <-opened; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("open while the schema lock is held = %v, want the context deadline", err)
+	}
+}
+
 // TestPostgresStore_WaiterRereadsVersionUnderLock: an open that found the
-// database behind, then waited for pgSchemaLock while another process
+// database behind, then waited for the schema lock while another process
 // upgraded it, must not run the DDL again. Shown with a row-only role, which
 // fails if it tries.
 func TestPostgresStore_WaiterRereadsVersionUnderLock(t *testing.T) {
@@ -240,15 +292,7 @@ func TestPostgresStore_WaiterRereadsVersionUnderLock(t *testing.T) {
 	ctx := context.Background()
 	roURL := rowOnlyURL(t, s)
 
-	holder, err := s.pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lock := holder.Hijack() // closing it releases the lock, whatever happens below
-	defer func() { _ = lock.Close(ctx) }()
-	if _, err := lock.Exec(ctx, pgSchemaLock); err != nil {
-		t.Fatal(err)
-	}
+	lock := holdSchemaLock(t, s)
 	if _, err := lock.Exec(ctx, `DROP TABLE rbac_proxy_schema_version`); err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +305,8 @@ func TestPostgresStore_WaiterRereadsVersionUnderLock(t *testing.T) {
 		}
 		opened <- err
 	}()
-	waitForLockWaiter(t, s, "advisory")
+	waitFor(t, s, "the open to poll the schema lock",
+		`SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_try_advisory_lock(%'`)
 
 	// Another process finishes the upgrade while the open waits.
 	for _, q := range []string{
@@ -309,7 +354,8 @@ func TestPostgresStore_UpgradeDoesNotDeadlockWithRestore(t *testing.T) {
 		}
 		opened <- err
 	}()
-	waitForLockWaiter(t, s, "relation") // the upgrade reached audit_log
+	waitFor(t, s, "the upgrade to wait for audit_log",
+		`SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation'`)
 
 	if _, err := tx.Exec(ctx, `DELETE FROM users`); err != nil {
 		t.Fatalf("restore side: %v", err)

@@ -90,8 +90,9 @@ const pgSchemaVersionTable = `CREATE TABLE IF NOT EXISTS rbac_proxy_schema_versi
 // from before versioning, runs all of it.
 var pgSchemaDDL = append(append(append([]string{schema}, pgMigrations...), pgAuditSchema, pgAuditIndex), pgRBACSchema...)
 
-// pgSchemaLock serialises schema upgrades across processes.
-const pgSchemaLock = `SELECT pg_advisory_lock(hashtext('swarm-rbac-proxy.schema'))`
+// pgSchemaLockKey identifies the advisory lock that serialises schema
+// upgrades across processes.
+const pgSchemaLockKey = `hashtext('swarm-rbac-proxy.schema')`
 
 // PostgresStore implements UserStore backed by PostgreSQL.
 type PostgresStore struct {
@@ -131,12 +132,13 @@ func NewPostgresStore(ctx context.Context, connString string) (*PostgresStore, e
 
 // ensurePgSchema brings the database to pgSchemaVersion. At that version it
 // only reads the version, taking no lock, so an up-to-date open never waits
-// behind another process's upgrade. Otherwise it takes pgSchemaLock, so that processes
-// opening the same database at once (the proxy, a `swcproxy` call, a bootstrap
-// check) upgrade it once, and runs the DDL one statement at a time. Each
-// statement commits on its own, so no table lock spans two of them and none
-// can deadlock against a multi-table transaction such as Restore. The version
-// is recorded last; a run that stops part-way is finished by the next one.
+// behind another process's upgrade. Otherwise it takes the pgSchemaLockKey
+// lock, so that processes opening the same database at once (the proxy, a
+// `swcproxy` call, a bootstrap check) upgrade it once, and runs the DDL one
+// statement at a time. Each statement commits on its own, so no table lock
+// spans two of them and none can deadlock against a multi-table transaction
+// such as Restore. The version is recorded last; a run that stops part-way is
+// finished by the next one.
 func ensurePgSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	v, err := pgStoredSchemaVersion(ctx, pool)
 	if err != nil || v >= pgSchemaVersion {
@@ -151,8 +153,22 @@ func ensurePgSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	// returned to the pool, where the lock would outlive this call.
 	c := pc.Hijack()
 	defer func() { _ = c.Close(ctx) }()
-	if _, err := c.Exec(ctx, pgSchemaLock); err != nil {
-		return err
+	// Polled, because a blocking pg_advisory_lock goes on waiting on the server
+	// when this process gives up and exits before pgx's cancel request goes
+	// out, then takes the lock and holds it for a session nobody uses.
+	for {
+		var locked bool
+		if err := c.QueryRow(ctx, `SELECT pg_try_advisory_lock(`+pgSchemaLockKey+`)`).Scan(&locked); err != nil {
+			return err
+		}
+		if locked {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	if v, err = pgStoredSchemaVersion(ctx, c); err != nil || v >= pgSchemaVersion {
 		return err // upgraded by another process while this one waited
