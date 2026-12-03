@@ -71,7 +71,7 @@ swarm-rbac-proxy/
       rbac.go           — RBACStore interface, Role/RoleBinding/PermissionRule types, resource/verb vocabulary, built-in roles, effective-permission resolver, seeding, legacy migration, last-admin lockout helpers
       memory.go         — in-memory UserStore + AuditStore + RBACStore + BackupStore (dev/testing)
       sqlite.go         — SQLite UserStore + AuditStore + RBACStore + BackupStore (modernc.org/sqlite, default, with migrations; rules stored as JSON)
-      postgres.go       — PostgreSQL UserStore + AuditStore + RBACStore + BackupStore (pgx/v5; rules stored as JSONB). DDL runs only when `schema_version` is behind `pgSchemaVersion`, in one transaction under an advisory lock. NewPostgresStoreWithRetry adds startup connection-wait (server-only; CLI fails fast)
+      postgres.go       — PostgreSQL UserStore + AuditStore + RBACStore + BackupStore (pgx/v5; rules stored as JSONB). DDL runs only when `rbac_proxy_schema_version` is behind `pgSchemaVersion`, one statement at a time under a session advisory lock. NewPostgresStoreWithRetry adds startup connection-wait (server-only; CLI fails fast)
       contract_test.go  — shared contract tests for all store implementations (user + audit)
       rbac_contract_test.go — shared RBAC contract tests (roles, bindings, resolver, seeding, migration, lockout)
       memory_test.go    — memory store unit tests

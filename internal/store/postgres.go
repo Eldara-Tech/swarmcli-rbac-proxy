@@ -72,18 +72,22 @@ var pgMigrations = []string{
 // pgSchemaVersion is the schema that pgSchemaDDL builds. A database recorded
 // at it (or later) is opened without any DDL, so after a version's first start
 // the proxy can run as a role that may only read and write rows (#187). Bump it
-// with every change to pgSchemaDDL; TestPgSchemaVersionTracksDDL enforces that.
+// with every change to the DDL; TestPgSchemaVersionTracksDDL checks for that.
+// Keep changes additive: an older binary opens a newer database without DDL.
 const pgSchemaVersion = 1
 
-const pgSchemaVersionTable = `CREATE TABLE IF NOT EXISTS schema_version (
+const pgSchemaVersionTable = `CREATE TABLE IF NOT EXISTS rbac_proxy_schema_version (
     version    INTEGER PRIMARY KEY,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );`
 
 // pgSchemaDDL builds the schema in order. Every statement is idempotent, so a
-// database at any earlier version, including one from before schema_version
-// existed, runs all of it.
+// database at any earlier version, including one from before versioning, runs
+// all of it.
 var pgSchemaDDL = append(append([]string{schema}, pgMigrations...), pgAuditSchema, pgAuditIndex, pgRBACSchema)
+
+// pgSchemaLock serialises schema upgrades across processes.
+const pgSchemaLock = `SELECT pg_advisory_lock(hashtext('swarm-rbac-proxy.schema'))`
 
 // PostgresStore implements UserStore backed by PostgreSQL.
 type PostgresStore struct {
@@ -122,51 +126,64 @@ func NewPostgresStore(ctx context.Context, connString string) (*PostgresStore, e
 }
 
 // ensurePgSchema brings the database to pgSchemaVersion. At that version it
-// only reads schema_version. Otherwise it runs pgSchemaDDL and records the
-// version in one transaction, under an advisory lock so that processes opening
-// the same database at once (the proxy, a `swcproxy` call, a bootstrap check)
-// migrate it once rather than racing on CREATE TABLE.
+// only reads the version. Otherwise it takes pgSchemaLock, so that processes
+// opening the same database at once (the proxy, a `swcproxy` call, a bootstrap
+// check) upgrade it once, and runs the DDL one statement at a time. Each
+// statement commits on its own, so no table lock spans two of them and none
+// can deadlock against a multi-table transaction such as Restore. The version
+// is recorded last; a run that stops part-way is finished by the next one.
 func ensurePgSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	var v int
-	err := pool.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&v)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table: not yet versioned
-		err = nil
-	}
-	if err != nil {
-		lPostgres().Errorw("reading schema version failed", "error", err)
+	v, err := pgStoredSchemaVersion(ctx, pool)
+	if err != nil || v >= pgSchemaVersion {
 		return err
-	}
-	if v >= pgSchemaVersion {
-		return nil
 	}
 
-	tx, err := pool.Begin(ctx)
+	pc, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
-	steps := append([]string{
-		`SELECT pg_advisory_xact_lock(hashtext('swarm-rbac-proxy.schema'))`,
-		pgSchemaVersionTable,
-	}, pgSchemaDDL...)
-	for _, s := range steps {
-		if _, err := tx.Exec(ctx, s); err != nil {
+	// The lock is the session's: closing the connection, rather than returning
+	// it to the pool, releases it on every path.
+	c := pc.Hijack()
+	defer func() { _ = c.Close(ctx) }()
+	if _, err := c.Exec(ctx, pgSchemaLock); err != nil {
+		return err
+	}
+	if v, err = pgStoredSchemaVersion(ctx, c); err != nil || v >= pgSchemaVersion {
+		return err // upgraded by another process while this one waited
+	}
+	for _, s := range append([]string{pgSchemaVersionTable}, pgSchemaDDL...) {
+		if _, err := c.Exec(ctx, s); err != nil {
 			lPostgres().Errorw("schema migration failed", "error", err, "sql", s)
+			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "42501" { // insufficient_privilege
 				return fmt.Errorf("migrate schema to version %d, which needs a role that can create and alter the tables, normally their owner: %w", pgSchemaVersion, err)
 			}
 			return fmt.Errorf("migrate schema to version %d: %w", pgSchemaVersion, err)
 		}
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO schema_version (version) VALUES ($1) ON CONFLICT DO NOTHING`, pgSchemaVersion); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	if _, err := c.Exec(ctx, `INSERT INTO rbac_proxy_schema_version (version) VALUES ($1) ON CONFLICT DO NOTHING`, pgSchemaVersion); err != nil {
 		return err
 	}
 	lPostgres().Infow("schema migrated", "from", v, "to", pgSchemaVersion)
 	return nil
+}
+
+// pgStoredSchemaVersion reads the recorded schema version: 0 when there is
+// none yet, on a fresh database or one written before versioning.
+func pgStoredSchemaVersion(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (int, error) {
+	var v int
+	err := q.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM rbac_proxy_schema_version`).Scan(&v)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table
+		return 0, nil
+	}
+	if err != nil {
+		lPostgres().Errorw("reading schema version failed", "error", err)
+	}
+	return v, err
 }
 
 // NewPostgresStoreWithRetry calls NewPostgresStore, retrying with exponential

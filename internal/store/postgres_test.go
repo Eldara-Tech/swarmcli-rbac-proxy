@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -131,10 +132,36 @@ func pgTestURL(t *testing.T) string {
 func pgSchemaVersionIn(t *testing.T, s *PostgresStore) int {
 	t.Helper()
 	var v int
-	if err := s.pool.QueryRow(context.Background(), `SELECT MAX(version) FROM schema_version`).Scan(&v); err != nil {
-		t.Fatalf("read schema_version: %v", err)
+	if err := s.pool.QueryRow(context.Background(), `SELECT MAX(version) FROM rbac_proxy_schema_version`).Scan(&v); err != nil {
+		t.Fatalf("read rbac_proxy_schema_version: %v", err)
 	}
 	return v
+}
+
+// rowOnlyURL creates a role with the grants docs/configuration.md names for
+// running between upgrades, and returns s's database URL logged in as it.
+func rowOnlyURL(t *testing.T, s *PostgresStore) string {
+	t.Helper()
+	ctx := context.Background()
+	dropRole := `DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'rbac_rowonly') THEN
+		DROP OWNED BY rbac_rowonly; DROP ROLE rbac_rowonly; END IF; END $$`
+	for _, q := range []string{
+		dropRole,
+		`CREATE ROLE rbac_rowonly LOGIN PASSWORD 'rowonly'`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON users, audit_log, roles, role_bindings TO rbac_rowonly`,
+		`GRANT SELECT ON rbac_proxy_schema_version TO rbac_rowonly`,
+	} {
+		if _, err := s.pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	t.Cleanup(func() { _, _ = s.pool.Exec(ctx, dropRole) })
+	u, err := url.Parse(pgTestURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword("rbac_rowonly", "rowonly")
+	return u.String()
 }
 
 // TestPostgresStore_RowOnlyRoleOpensWithoutDDL is #187: once the schema is at
@@ -143,25 +170,7 @@ func pgSchemaVersionIn(t *testing.T, s *PostgresStore) int {
 func TestPostgresStore_RowOnlyRoleOpensWithoutDDL(t *testing.T) {
 	s := newTestPostgresStore(t)
 	ctx := context.Background()
-	dropRole := `DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'rbac_rowonly') THEN
-		DROP OWNED BY rbac_rowonly; DROP ROLE rbac_rowonly; END IF; END $$`
-	for _, q := range []string{
-		dropRole,
-		`CREATE ROLE rbac_rowonly LOGIN PASSWORD 'rowonly'`,
-		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO rbac_rowonly`,
-	} {
-		if _, err := s.pool.Exec(ctx, q); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	t.Cleanup(func() { _, _ = s.pool.Exec(ctx, dropRole) })
-
-	u, err := url.Parse(pgTestURL(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword("rbac_rowonly", "rowonly")
-	ro, err := NewPostgresStore(ctx, u.String())
+	ro, err := NewPostgresStore(ctx, rowOnlyURL(t, s))
 	if err != nil {
 		t.Fatalf("open as a row-only role: %v", err)
 	}
@@ -179,16 +188,124 @@ func TestPostgresStore_RowOnlyRoleOpensWithoutDDL(t *testing.T) {
 	}
 }
 
+// waitForLockWaiter blocks until some session waits on a lock of the given
+// pg_locks locktype, so a test can act while another open is parked there.
+func waitForLockWaiter(t *testing.T, s *PostgresStore, locktype string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		var n int
+		if err := s.pool.QueryRow(context.Background(),
+			`SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = $1`, locktype).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			return
+		}
+	}
+	t.Fatalf("no session started waiting on a %s lock", locktype)
+}
+
+// TestPostgresStore_WaiterRereadsVersionUnderLock: an open that found the
+// database behind, then waited for pgSchemaLock while another process
+// upgraded it, must not run the DDL again. Shown with a row-only role, which
+// fails if it tries.
+func TestPostgresStore_WaiterRereadsVersionUnderLock(t *testing.T) {
+	s := newTestPostgresStore(t)
+	ctx := context.Background()
+	roURL := rowOnlyURL(t, s)
+
+	holder, err := s.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := holder.Hijack() // closing it releases the lock, whatever happens below
+	defer func() { _ = lock.Close(ctx) }()
+	if _, err := lock.Exec(ctx, pgSchemaLock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.Exec(ctx, `DROP TABLE rbac_proxy_schema_version`); err != nil {
+		t.Fatal(err)
+	}
+
+	opened := make(chan error, 1)
+	go func() {
+		ro, err := NewPostgresStore(ctx, roURL)
+		if err == nil {
+			ro.Close()
+		}
+		opened <- err
+	}()
+	waitForLockWaiter(t, s, "advisory")
+
+	// Another process finishes the upgrade while the open waits.
+	for _, q := range []string{
+		pgSchemaVersionTable,
+		`INSERT INTO rbac_proxy_schema_version (version) VALUES (` + strconv.Itoa(pgSchemaVersion) + `)`,
+		`GRANT SELECT ON rbac_proxy_schema_version TO rbac_rowonly`,
+	} {
+		if _, err := lock.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := lock.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-opened; err != nil {
+		t.Fatalf("open after another process upgraded: %v", err)
+	}
+}
+
+// TestPostgresStore_UpgradeDoesNotDeadlockWithRestore: a Restore-shaped
+// transaction locks audit_log, then users, while an upgrade start runs the
+// DDL. Held in one transaction, the DDL's lock on users and its wait for
+// audit_log formed a cycle (deadlock detected, 40P01).
+func TestPostgresStore_UpgradeDoesNotDeadlockWithRestore(t *testing.T) {
+	s := newTestPostgresStore(t)
+	ctx := context.Background()
+	if _, err := s.pool.Exec(ctx, `DROP TABLE rbac_proxy_schema_version`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM audit_log`); err != nil {
+		t.Fatal(err)
+	}
+
+	dbURL := pgTestURL(t)
+	opened := make(chan error, 1)
+	go func() {
+		up, err := NewPostgresStore(ctx, dbURL)
+		if err == nil {
+			up.Close()
+		}
+		opened <- err
+	}()
+	waitForLockWaiter(t, s, "relation") // the upgrade reached audit_log
+
+	if _, err := tx.Exec(ctx, `DELETE FROM users`); err != nil {
+		t.Fatalf("restore side: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("restore side: %v", err)
+	}
+	if err := <-opened; err != nil {
+		t.Fatalf("upgrade side: %v", err)
+	}
+}
+
 // TestPostgresStore_UpgradesUnversionedDatabase opens a database written before
-// schema_version existed, missing a column an early release lacked: the DDL runs
+// versioning, missing a column an early release lacked: the DDL runs
 // and the version is recorded.
 func TestPostgresStore_UpgradesUnversionedDatabase(t *testing.T) {
 	s := newTestPostgresStore(t)
 	ctx := context.Background()
-	// schema_version first: should this test stop half-way, the next open still
+	// The version table first: should this test stop half-way, the next open still
 	// sees an unversioned database and restores the column.
 	for _, q := range []string{
-		`DROP TABLE schema_version`,
+		`DROP TABLE rbac_proxy_schema_version`,
 		`ALTER TABLE users DROP COLUMN token_issued_at`,
 	} {
 		if _, err := s.pool.Exec(ctx, q); err != nil {
@@ -210,7 +327,7 @@ func TestPostgresStore_UpgradesUnversionedDatabase(t *testing.T) {
 		t.Fatal("token_issued_at was not restored")
 	}
 	if v := pgSchemaVersionIn(t, up); v != pgSchemaVersion {
-		t.Fatalf("schema_version = %d, want %d", v, pgSchemaVersion)
+		t.Fatalf("rbac_proxy_schema_version = %d, want %d", v, pgSchemaVersion)
 	}
 }
 
@@ -220,7 +337,7 @@ func TestPostgresStore_UpgradesUnversionedDatabase(t *testing.T) {
 func TestPostgresStore_ConcurrentFirstOpen(t *testing.T) {
 	s := newTestPostgresStore(t)
 	ctx := context.Background()
-	if _, err := s.pool.Exec(ctx, `DROP TABLE schema_version, role_bindings, roles, audit_log, users`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP TABLE rbac_proxy_schema_version, role_bindings, roles, audit_log, users`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -242,10 +359,10 @@ func TestPostgresStore_ConcurrentFirstOpen(t *testing.T) {
 		}
 	}
 	var rows int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM schema_version`).Scan(&rows); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM rbac_proxy_schema_version`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if rows != 1 {
-		t.Fatalf("schema_version has %d rows, want 1", rows)
+		t.Fatalf("rbac_proxy_schema_version has %d rows, want 1", rows)
 	}
 }
