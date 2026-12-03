@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -185,7 +186,7 @@ func TestIssueCert(t *testing.T) {
 		t.Fatalf("LoadCA: %v", err)
 	}
 
-	certPEM, keyPEM, err := ca.IssueCert("alice")
+	certPEM, keyPEM, err := ca.IssueCert("alice", "u-42")
 	if err != nil {
 		t.Fatalf("IssueCert: %v", err)
 	}
@@ -202,6 +203,9 @@ func TestIssueCert(t *testing.T) {
 
 	if cert.Subject.CommonName != "alice" {
 		t.Errorf("CN = %q, want %q", cert.Subject.CommonName, "alice")
+	}
+	if id, ok := UserID(cert); !ok || id != "u-42" {
+		t.Errorf("UserID = %q, %v; want %q, true", id, ok, "u-42")
 	}
 	if len(cert.ExtKeyUsage) != 1 || cert.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
 		t.Errorf("ExtKeyUsage = %v, want [ClientAuth]", cert.ExtKeyUsage)
@@ -255,7 +259,7 @@ func TestIssueCert_UniqueSerialsParallel(t *testing.T) {
 	for i := range n {
 		go func(idx int) {
 			defer wg.Done()
-			certPEM, _, err := ca.IssueCert("user")
+			certPEM, _, err := ca.IssueCert("user", "u-1")
 			if err != nil {
 				t.Errorf("IssueCert: %v", err)
 				return
@@ -298,5 +302,21 @@ func TestCACertPEM(t *testing.T) {
 	}
 	if cert.Subject.CommonName != "Test CA" {
 		t.Errorf("CN = %q, want %q", cert.Subject.CommonName, "Test CA")
+	}
+}
+
+func TestUserID_IgnoresCertificatesWithoutOne(t *testing.T) {
+	// The bootstrap signs the seed admin's certificate itself, and older
+	// proxies issued none with an ID: both still authenticate by name.
+	other, _ := url.Parse("urn:example:user:u-1")
+	web, _ := url.Parse("https://swarm.example.com/user/u-1")
+	for name, uris := range map[string][]*url.URL{
+		"no URIs":          nil,
+		"another URN":      {other},
+		"not a URN at all": {web},
+	} {
+		if id, ok := UserID(&x509.Certificate{URIs: uris}); ok {
+			t.Errorf("%s: UserID = %q, true; want none", name, id)
+		}
 	}
 }

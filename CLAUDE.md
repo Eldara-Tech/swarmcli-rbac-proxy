@@ -361,7 +361,7 @@ closed #63 is [docs/security.md § Overlay network
 trust](docs/security.md#overlay-network-trust), and `git log` is the record of
 the rest.
 
-- **#62**: no certificate rotation mechanism — client certs are valid for 1 year and there is no CRL or OCSP. Revocation means deleting the user, after which the proxy rejects the cert because its CN no longer matches an enabled user. Stated for operators in [docs/security.md § Certificate lifecycle](docs/security.md).
+- **#62**: no certificate rotation mechanism — client certs are valid for 1 year and there is no CRL or OCSP. Revocation means disabling or deleting the user, after which the proxy rejects the cert because its CN no longer matches an enabled user. A proxy-issued cert also carries its user's ID (`certauth.UserID`), so re-creating the name does not revive it; the bootstrap-signed seed admin cert carries none, which is why the check skips a cert without one. Stated for operators in [docs/security.md § Certificate lifecycle](docs/security.md).
 - **#64** (partial): the proxy now refuses to start when `PROXY_ADMIN_TOKEN` is empty and the store holds ≥1 admin, but persisting the token across redeploys is still operator responsibility.
 - **#75**: the Dockerfile runs as root — accepted. The proxy needs Docker socket access, which is root-equivalent, so a non-root image would need a root-start entrypoint for negligible benefit.
 

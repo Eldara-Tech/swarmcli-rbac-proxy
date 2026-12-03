@@ -8,10 +8,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"swarm-rbac-proxy/internal/certauth"
 	"swarm-rbac-proxy/internal/store"
 )
 
@@ -137,6 +139,53 @@ func TestRequireClientCert_OK(t *testing.T) {
 	}
 	if gotUser.Username != "alice" {
 		t.Errorf("username = %q, want %q", gotUser.Username, "alice")
+	}
+}
+
+// certFor is alice's certificate as the proxy issues it, bound to userID.
+func certFor(t *testing.T, userID string) *x509.Certificate {
+	t.Helper()
+	ca, err := certauth.GenerateCA()
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	certPEM, _, err := ca.IssueCert("alice", userID)
+	if err != nil {
+		t.Fatalf("IssueCert: %v", err)
+	}
+	block, _ := pem.Decode(certPEM)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	return cert
+}
+
+func serveAs(s store.UserStore, cert *x509.Certificate) int {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	w := httptest.NewRecorder()
+	RequireClientCert(s, okHandler).ServeHTTP(w, r)
+	return w.Code
+}
+
+func TestRequireClientCert_ACertificateForThisUserPasses(t *testing.T) {
+	s := &mockUserStore{users: map[string]*store.User{
+		"alice": {ID: "u-2", Username: "alice", Enabled: true},
+	}}
+	if code := serveAs(s, certFor(t, "u-2")); code != http.StatusOK {
+		t.Errorf("status = %d, want 200", code)
+	}
+}
+
+func TestRequireClientCert_ACertificateForAnEarlierUserOfTheNameIsRefused(t *testing.T) {
+	// alice was deleted and created again: her old certificate carries the
+	// ID of the user that no longer exists.
+	s := &mockUserStore{users: map[string]*store.User{
+		"alice": {ID: "u-2", Username: "alice", Enabled: true},
+	}}
+	if code := serveAs(s, certFor(t, "u-1")); code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", code)
 	}
 }
 
