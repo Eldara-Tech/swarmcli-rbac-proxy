@@ -141,6 +141,18 @@ func Load(path string) (Config, error) {
 		}
 	}
 
+	// PROXY_DATABASE_URL_FILE does the same for the PostgreSQL connection
+	// string, which carries the database password.
+	if cfg.DatabaseURL == "" {
+		if path := os.Getenv("PROXY_DATABASE_URL_FILE"); path != "" {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return cfg, fmt.Errorf("read PROXY_DATABASE_URL_FILE %q: %w", path, err)
+			}
+			cfg.DatabaseURL = strings.TrimRight(string(data), " \t\r\n")
+		}
+	}
+
 	if v := os.Getenv("PROXY_ONBOARDING_TOKEN_TTL"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
