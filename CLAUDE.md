@@ -116,7 +116,13 @@ with it (deny-wins).
   `user`) →operator (operator, not viewer, so an upgraded non-admin keeps the
   non-protected create/update/exec it had pre-RBAC). It runs every start, so it
   must not map a viewer or responder to operator. `User.Role` is retained as the source for the protected-stack
-  `isAdmin` gate (a separate axis from RBAC).
+  `isAdmin` gate (a separate axis from RBAC). A permission added to an existing
+  built-in after release needs its own one-time migration, because seeding never
+  touches a present role: `MigrateAIGrant` is the pattern. Its marker is an
+  audit row (`role.migrated`, resource `migration:ai-grant`), not a table, so it
+  needs no schema version bump and travels with the roles through backup,
+  restore and `swcproxy migrate`; without a marker, an admin's removal of the
+  grant would be undone on the next start.
 - **Mapping**: `internal/api/rbacmap.go` maps each request to one
   `{resource, verb}` (e.g. `GET /services`→`services:list`,
   `POST /services/{id}/update`→`services:update`, `/v1/exec`→`exec:create`,
@@ -125,7 +131,10 @@ with it (deny-wins).
   scopes to swarm service-task containers, so its disclosure matches
   `GET /tasks` (also `services:list`); non-GET `/v1/containers` falls through
   to unmapped/admin-only; `GET /v1/license`→`system:get`, the agent-manager's
-  licence verdict, which every role may ask for and the proxy only routes).
+  licence verdict, which every role may ask for and the proxy only routes;
+  `POST /v1/ai/chat`→`ai:create`, `GET /v1/ai/status`→`ai:get`,
+  `POST /v1/ai/test`→`ai:update` — admin-only by default because a test makes
+  the relay call an arbitrary URL).
   Reads are authorized too. Unmapped/raw ops
   (`POST /containers/create`) map to the `unmapped` sentinel → admin-only.
 - **Stacks via label**: there is no `/stacks` Docker endpoint — a stack deploy
@@ -157,7 +166,8 @@ with it (deny-wins).
   `docs/api.md` and `docs/configuration.md`, so it is a pointer now. The shape worth
   keeping in mind while editing `internal/api/rbacmap.go`: `viewer` is read-only and
   has no access at all to volumes, configs or secrets; `responder` is `viewer` plus
-  `services: update` and nothing else, for the mobile app — it stays non-root only
+  `services: update`, for the mobile app (both also hold `ai: get, create`, like
+  operator, which changes nothing in the swarm) — it stays non-root only
   because #166's update-without-create limit applies to it, so it must never gain
   create on services or stacks; `operator` adds create/update
   on stacks and services plus `exec`/`port-forward` create; only `admin` reaches

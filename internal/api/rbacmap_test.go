@@ -80,6 +80,15 @@ func TestMapRequest(t *testing.T) {
 		{"agent volume file upload", "POST", "/v1/volumes/vol/files/upload", store.ResourceVolumes, store.VerbUpdate, false},
 		{"agent license", "GET", "/v1/license", store.ResourceSystem, store.VerbGet, false},
 		{"agent license non-GET is admin-only", "POST", "/v1/license", resourceUnmapped, store.VerbCreate, false},
+		{"ai chat", "POST", "/v1/ai/chat", store.ResourceAI, store.VerbCreate, false},
+		{"ai test", "POST", "/v1/ai/test", store.ResourceAI, store.VerbUpdate, false},
+		{"ai status", "GET", "/v1/ai/status", store.ResourceAI, store.VerbGet, false},
+		{"ai chat non-POST is admin-only", "GET", "/v1/ai/chat", resourceUnmapped, store.VerbGet, false},
+		{"ai test non-POST is admin-only", "PUT", "/v1/ai/test", resourceUnmapped, store.VerbUpdate, false},
+		{"ai status non-GET is admin-only", "POST", "/v1/ai/status", resourceUnmapped, store.VerbCreate, false},
+		{"ai chat subpath is admin-only", "POST", "/v1/ai/chat/x", resourceUnmapped, store.VerbCreate, false},
+		{"unknown ai path is admin-only", "POST", "/v1/ai/setup", resourceUnmapped, store.VerbCreate, false},
+		{"ai root is admin-only", "GET", "/v1/ai", resourceUnmapped, store.VerbGet, false},
 
 		// Unmapped → admin-only sentinel.
 		{"raw container create", "POST", "/containers/create", resourceUnmapped, store.VerbCreate, false},

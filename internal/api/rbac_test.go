@@ -82,6 +82,13 @@ func TestRBACMatrix(t *testing.T) {
 		{"ping", "GET", "/_ping", "", allow, allow, allow, allow},
 		{"licence verdict (agent)", "GET", "/v1/license", "", allow, allow, allow, allow},
 
+		// AI Diagnose: every role may ask and read where it points; only admin
+		// may set it up or test an endpoint.
+		{"ai chat", "POST", "/v1/ai/chat", "{}", allow, allow, allow, allow},
+		{"ai status", "GET", "/v1/ai/status", "", allow, allow, allow, allow},
+		{"ai test", "POST", "/v1/ai/test", "{}", deny, deny, deny, allow},
+		{"ai unknown path", "POST", "/v1/ai/setup", "{}", deny, deny, deny, allow},
+
 		// Standalone (unlabeled) mutations.
 		{"standalone service create", "POST", "/services/create", "{}", deny, deny, allow, allow},
 		{"standalone secret create", "POST", "/secrets/create", "{}", deny, deny, deny, allow},

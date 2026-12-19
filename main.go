@@ -833,6 +833,9 @@ func main() {
 	if err := store.SeedDefaultRoles(context.Background(), rbacStore); err != nil {
 		l().Fatalw("seed default roles failed", "error", err)
 	}
+	if err := store.MigrateAIGrant(context.Background(), rbacStore, auditStore); err != nil {
+		l().Fatalw("granting ai to the built-in roles failed", "error", err)
+	}
 	if shadowed, err := store.ShadowedBuiltins(context.Background(), rbacStore); err != nil {
 		l().Warnw("could not check for custom roles named like built-ins", "error", err)
 	} else if len(shadowed) > 0 {
