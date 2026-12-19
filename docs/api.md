@@ -319,9 +319,9 @@ The recognised agent-manager verbs:
 | `/v1/exec`     | GET    | WebSocket exec into a Swarm task (`?task_id=&cmd=`).                 | `ExecGuard`: protected-stack containers require `admin` role; non-protected allowed for all authenticated. |
 | `/v1/logs`     | GET    | WebSocket service log stream (`?task_id=&follow=&tail=`).            | None (read-only).                                                                                           |
 | `/v1/forward`  | GET    | WebSocket raw-TCP relay (`?task_id=&container_port=`).               | `ExecGuard`: forward to protected-stack tasks is **denied for every external role, including admin**. `dest_addr` query parameter is **rejected with HTTP 400** at the proxy edge (SSRF mitigation). |
-| `/v1/ai/chat`   | POST   | AI Diagnose: ask the swarm's configured model about a service.      | RBAC `ai: create` (every built-in role). |
+| `/v1/ai/chat`   | POST   | AI Diagnose: ask the swarm's configured model about a service.      | RBAC `ai: create` (every built-in role). A 2xx is audited as `ai.diagnosed`. |
 | `/v1/ai/status` | GET    | AI Diagnose: which endpoint and model the swarm's relay uses.       | RBAC `ai: get` (every built-in role). |
-| `/v1/ai/test`   | POST   | AI Diagnose setup: try a candidate endpoint from the relay.         | RBAC `ai: update` (admin only by default). |
+| `/v1/ai/test`   | POST   | AI Diagnose setup: try a candidate endpoint from the relay.         | RBAC `ai: update` (admin only by default). A 2xx is audited as `ai.tested`. |
 
 Audit denials use `AuditGuardBlocked` with a discriminator of `exec:<path>` or `forward:<path>`.
 

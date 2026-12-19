@@ -134,7 +134,9 @@ with it (deny-wins).
   licence verdict, which every role may ask for and the proxy only routes;
   `POST /v1/ai/chat`→`ai:create`, `GET /v1/ai/status`→`ai:get`,
   `POST /v1/ai/test`→`ai:update` — admin-only by default because a test makes
-  the relay call an arbitrary URL).
+  the relay call an arbitrary URL; a 2xx chat or test is audited from
+  `RBACMiddleware` as `ai.diagnosed`/`ai.tested`, there rather than in the
+  guards because those are no-ops without a protected stack).
   Reads are authorized too. Unmapped/raw ops
   (`POST /containers/create`) map to the `unmapped` sentinel → admin-only.
 - **Stacks via label**: there is no `/stacks` Docker endpoint — a stack deploy

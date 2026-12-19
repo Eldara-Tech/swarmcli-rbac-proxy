@@ -67,6 +67,10 @@ const (
 	AuditVolumeFileRenamed  AuditAction = "volume.file.renamed"
 	AuditVolumeFileUploaded AuditAction = "volume.file.uploaded"
 	AuditVolumePruned       AuditAction = "volume.pruned"
+	// AI Diagnose calls (recorded on success; denials are AuditRBACDenied).
+	// The record names who asked, never what was sent or answered.
+	AuditAIDiagnosed AuditAction = "ai.diagnosed"
+	AuditAITested    AuditAction = "ai.tested"
 	// Logical backup/restore (recorded on success).
 	AuditBackupExported AuditAction = "backup.exported"
 	AuditBackupRestored AuditAction = "backup.restored"

@@ -111,7 +111,8 @@ why a service is unhealthy (`ai: create`) and `GET /v1/ai/status` reads which
 endpoint and model it uses (`ai: get`). `POST /v1/ai/test` checks a candidate
 endpoint during setup (`ai: update`) and is admin-only by default, because it
 makes the relay call whatever URL it is given. None of the three changes
-anything in the swarm. Any other method or path under `/v1/ai` is unmapped.
+anything in the swarm. Any other method or path under `/v1/ai` is unmapped. A
+successful diagnosis or test is audited; see [Auditing](#auditing).
 
 ### How stacks are authorized
 
@@ -262,10 +263,17 @@ The complete action vocabulary, which is what you need when writing a SIEM rule:
 | Denials | `rbac.denied` (policy engine), `guard.blocked` (protected-stack guard, volume denials included) |
 | RBAC management | `role.created`, `role.updated`, `role.deleted`, `binding.created`, `binding.deleted`, `role.migrated` (a one-time change the proxy made to the built-in roles on upgrade; the resource names the migration) |
 | Volumes | `volume.created`, `volume.deleted`, `volume.file.deleted`, `volume.file.renamed`, `volume.file.uploaded`, `volume.pruned` |
+| AI Diagnose | `ai.diagnosed` (a `POST /v1/ai/chat` answered with 2xx), `ai.tested` (a `POST /v1/ai/test` answered with 2xx) |
 | Backup | `backup.exported`, `backup.restored`, `db.migrated` (a completed `swcproxy migrate`, recorded on the destination store) |
 
 Volume actions are recorded on **success**; a volume denial appears as
 `guard.blocked` like every other guarded operation.
+
+AI Diagnose actions are recorded on **success** too, with the caller as actor
+and resource `ai:chat` or `ai:test`. A diagnosis sends a service's logs and spec
+to a model, so the record says who asked and when, never what was sent or
+answered. A call the relay could not complete is not recorded, and a denied one
+is `rbac.denied`.
 
 Each entry records id, timestamp, actor, action, resource (`type:id`), status
 (`success` / `denied`), detail and source IP. The actor is a username, or one of
