@@ -213,6 +213,14 @@ would let an admin certificate through any of them, it is a security change, not
 convenience one. `internal/api/guard.go` (`bodyHasProtectedNetworkAttachment`) and
 `internal/api/volumeguard.go` (`guardVolume`, the prune gate) are where they live.
 
+A fourth rule is admin-exempt rather than universal: a non-admin service create or
+update may not mount a protected-stack secret (`bodyMountsProtectedSecret`). Two
+invariants: references resolve by `SecretID` through the back-query, never by the
+client's `SecretName`, and the AI relay's secret is matched by its
+`swarmcli.io/ai=true` label because it deliberately carries no stack label. Admins
+stay exempt so `:ai setup` can rotate the relay's secret; the test that pins that
+is `TestGuard_ServiceSecretMounts` ("rotates the relay's AI secret").
+
 ## Architecture
 
 The code map and the request-chain description moved to

@@ -70,7 +70,10 @@ the entry with it.
   newly created non-admin user. A service spec can bind-mount the host or the
   Docker socket and add capabilities, so creating services makes `operator`
   **root-equivalent on every node that runs a non-protected workload**; grant
-  it accordingly.
+  it accordingly. It cannot mount a secret of the protected stack: the guard
+  refuses a service create or update that references one
+  ([configuration.md](configuration.md#permission-matrix)). That closes only the
+  direct path to those secrets, not the host and socket mounts above.
 - **`admin`** — unrestricted (`*:*`).
 
 ### Permission matrix

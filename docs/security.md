@@ -15,7 +15,7 @@ The proxy does **not** protect against:
 
 - Compromised client certificates (no revocation mechanism — delete the user instead).
 - Attacks on the Docker daemon itself (the proxy is a policy layer, not a sandbox).
-- A role that may create services, such as the built-in `operator`. It is root-equivalent on every node that runs a non-protected workload: a service spec can bind-mount the host filesystem or the Docker socket and add capabilities. Only the protected stack is shielded from it.
+- A role that may create services, such as the built-in `operator`. It is root-equivalent on every node that runs a non-protected workload: a service spec can bind-mount the host filesystem or the Docker socket and add capabilities. Only the protected stack is shielded from it: its services, networks and volumes, and its secrets, which a non-admin's service may not mount ([permission matrix](configuration.md#permission-matrix)). That last rule closes the direct path to those secrets, not the root-equivalent ones.
 - Network-level attacks between proxy and daemon (use backend TLS if the daemon is remote).
 - Compromised containers on the internal overlay network (see [overlay network trust](#overlay-network-trust) below).
 
