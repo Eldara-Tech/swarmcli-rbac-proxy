@@ -315,6 +315,9 @@ func (g *ResourceGuard) Wrap(next http.Handler) http.Handler {
 					writeError(w, http.StatusForbidden, "cannot attach to protected stack network")
 					return
 				}
+				if !isAdmin(r) && !g.secretMountAllowed(w, r, data, route.resource+":create", "protected stack secret mount") {
+					return
+				}
 			}
 
 		case "update":
@@ -354,6 +357,12 @@ func (g *ResourceGuard) Wrap(next http.Handler) http.Handler {
 					l().Warnw("guard: blocked update attaching to protected stack network", "path", r.URL.Path, "resource", route.resource, "id", route.id)
 					recordAudit(g.audit, r, store.AuditGuardBlocked, route.resource+":"+route.id, "denied", "protected stack network attachment (update)")
 					writeError(w, http.StatusForbidden, "cannot attach to protected stack network")
+					return
+				}
+				// The full spec is checked, not only what the update adds: a
+				// secret the service already mounts is read again by every
+				// task the update starts.
+				if !isAdmin(r) && !g.secretMountAllowed(w, r, data, route.resource+":"+route.id, "protected stack secret mount (update)") {
 					return
 				}
 			}
@@ -542,6 +551,109 @@ func (g *ResourceGuard) bodyHasProtectedNetworkAttachment(ctx context.Context, d
 		}
 	}
 	return false, nil
+}
+
+// aiSecretLabel marks the secret holding the AI relay's endpoint and key. It
+// carries no stack label, so that a stack removal keeps it; this label is how
+// the guard still knows it belongs to the protected stack's services.
+const aiSecretLabel = "swarmcli.io/ai"
+
+// secretMountAllowed answers the request itself and returns false when a
+// service create/update body mounts a protected-stack secret, or when that
+// cannot be verified. Only non-admin callers reach it.
+func (g *ResourceGuard) secretMountAllowed(w http.ResponseWriter, r *http.Request, data []byte, resource, detail string) bool {
+	mounted, err := g.bodyMountsProtectedSecret(r.Context(), data)
+	if err != nil {
+		l().Warnw("guard: secret back-query failed, blocking service write", "error", err, "path", r.URL.Path)
+		writeError(w, http.StatusServiceUnavailable, "cannot verify secret ownership")
+		return false
+	}
+	if mounted {
+		l().Warnw("guard: blocked service mounting a protected stack secret", "path", r.URL.Path)
+		recordAudit(g.audit, r, store.AuditGuardBlocked, resource, "denied", detail)
+		writeError(w, http.StatusForbidden, "cannot mount protected stack secret")
+		return false
+	}
+	return true
+}
+
+// bodyMountsProtectedSecret checks whether a service create/update payload's
+// TaskTemplate.ContainerSpec.Secrets references a secret of the protected
+// stack. Each reference is resolved by its SecretID through the Docker
+// back-query, never by the SecretName the client wrote beside it; a reference
+// with no ID is resolved by name, which the daemon rejects anyway. A 5xx from
+// the daemon is surfaced as an error so the caller can fail closed.
+func (g *ResourceGuard) bodyMountsProtectedSecret(ctx context.Context, data []byte) (bool, error) {
+	if len(data) == 0 {
+		return false, nil
+	}
+	var body struct {
+		TaskTemplate struct {
+			ContainerSpec struct {
+				Secrets []struct {
+					SecretID   string `json:"SecretID"`
+					SecretName string `json:"SecretName"`
+				} `json:"Secrets"`
+			} `json:"ContainerSpec"`
+		} `json:"TaskTemplate"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return false, err
+	}
+	for _, s := range body.TaskTemplate.ContainerSpec.Secrets {
+		ref := s.SecretID
+		if ref == "" {
+			ref = s.SecretName
+		}
+		if ref == "" {
+			continue
+		}
+		protected, err := g.isProtectedSecret(ctx, ref)
+		if err != nil {
+			return false, err
+		}
+		if protected {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// isProtectedSecret reports whether a secret belongs to the protected stack:
+// named with the stack's prefix, labelled with its namespace, or the AI
+// relay's secret. A secret the daemon does not know is not protected; the
+// daemon refuses a service that references it.
+func (g *ResourceGuard) isProtectedSecret(ctx context.Context, ref string) (bool, error) {
+	if g == nil || g.httpClient == nil {
+		return false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/secrets/"+url.PathEscape(ref), nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 500 {
+			return false, fmt.Errorf("docker API returned %d", resp.StatusCode)
+		}
+		return false, nil
+	}
+	var secret struct {
+		Spec struct {
+			Name   string            `json:"Name"`
+			Labels map[string]string `json:"Labels"`
+		} `json:"Spec"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&secret); err != nil {
+		return false, err
+	}
+	return strings.HasPrefix(secret.Spec.Name, g.stackName+"_") ||
+		secret.Spec.Labels[stackNamespaceLabel] == g.stackName ||
+		secret.Spec.Labels[aiSecretLabel] == "true", nil
 }
 
 // isProtectedExecTarget resolves the exec/forward target from the request
