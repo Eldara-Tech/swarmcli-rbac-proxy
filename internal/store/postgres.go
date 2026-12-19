@@ -453,6 +453,14 @@ func (s *PostgresStore) RecordAudit(ctx context.Context, e *AuditEntry) error {
 	return err
 }
 
+func (s *PostgresStore) HasAuditEntry(ctx context.Context, action AuditAction, resource string) (bool, error) {
+	var found bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM audit_log WHERE action = $1 AND resource = $2)`,
+		string(action), resource).Scan(&found)
+	return found, err
+}
+
 func (s *PostgresStore) ListAuditEntries(ctx context.Context, limit int) ([]AuditEntry, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT id, timestamp, actor, action, resource, status, detail, source_ip

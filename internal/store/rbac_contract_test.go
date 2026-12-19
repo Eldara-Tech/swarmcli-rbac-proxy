@@ -11,11 +11,13 @@ import (
 )
 
 // rbacTestStore is the union of interfaces the RBAC contract exercises. The
-// lockout helpers need both UserStore and RBACStore; all production stores
-// (memory, sqlite, postgres) satisfy both.
+// lockout helpers need both UserStore and RBACStore, and MigrateAIGrant keeps
+// its marker in the AuditStore; all production stores (memory, sqlite,
+// postgres) satisfy all three.
 type rbacTestStore interface {
 	UserStore
 	RBACStore
+	AuditStore
 }
 
 // testRBACStoreContract exercises the full RBACStore contract plus the shared
@@ -263,6 +265,146 @@ func testRBACStoreContract(t *testing.T, newStore func() rbacTestStore) {
 		}
 		if op, _ := s.GetRole(ctx, RoleOperator); !reflect.DeepEqual(op.Rules, edited) {
 			t.Errorf("operator edit clobbered: %+v", op.Rules)
+		}
+	})
+
+	// preAI seeds the built-in roles as a release before ResourceAI did: the
+	// defaults without the ai rule. Like seeding, it skips a name already taken.
+	preAI := func(t *testing.T, s rbacTestStore) {
+		t.Helper()
+		for _, r := range DefaultRoles() {
+			var rules []PermissionRule
+			for _, rule := range r.Rules {
+				if !reflect.DeepEqual(rule, aiDiagnoseRule()) {
+					rules = append(rules, rule)
+				}
+			}
+			r.Rules = rules
+			if err := s.CreateRole(ctx, &r); err != nil && !errors.Is(err, ErrRoleExists) {
+				t.Fatal(err)
+			}
+		}
+	}
+	migrate := func(t *testing.T, s rbacTestStore) {
+		t.Helper()
+		if err := MigrateAIGrant(ctx, s, s); err != nil {
+			t.Fatalf("MigrateAIGrant: %v", err)
+		}
+	}
+	rulesOf := func(t *testing.T, s rbacTestStore, name string) []PermissionRule {
+		t.Helper()
+		r, err := s.GetRole(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Rules
+	}
+	markers := func(t *testing.T, s rbacTestStore) []AuditEntry {
+		t.Helper()
+		entries, err := s.ListAuditEntries(ctx, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []AuditEntry
+		for _, e := range entries {
+			if e.Action == AuditRoleMigrated {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+
+	t.Run("MigrateAIGrant_FreshStoreChangesNothing", func(t *testing.T) {
+		s := newStore()
+		if err := SeedDefaultRoles(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		migrate(t, s)
+		for _, r := range DefaultRoles() {
+			if got := rulesOf(t, s, r.Name); !reflect.DeepEqual(got, r.Rules) {
+				t.Errorf("%s = %+v, want the default %+v", r.Name, got, r.Rules)
+			}
+		}
+		m := markers(t, s)
+		if len(m) != 1 || m[0].Resource != aiGrantMigration || m[0].Actor != "system" ||
+			m[0].Detail != "no built-in role needed ai: get, create" {
+			t.Errorf("markers = %+v, want one recording no change", m)
+		}
+	})
+
+	t.Run("MigrateAIGrant_GrantsRolesSeededBeforeIt", func(t *testing.T) {
+		s := newStore()
+		preAI(t, s)
+		// One built-in customised by an admin; the grant is appended to it too.
+		edited := []PermissionRule{{Resources: []string{ResourceSecrets}, Verbs: []string{VerbGet}}}
+		if err := s.UpdateRole(ctx, &Role{Name: RoleOperator, Rules: edited}); err != nil {
+			t.Fatal(err)
+		}
+		migrate(t, s)
+
+		for _, name := range []string{RoleViewer, RoleResponder} {
+			if got := rulesOf(t, s, name); !reflect.DeepEqual(got, defaultRole(t, name).Rules) {
+				t.Errorf("%s = %+v, want the default", name, got)
+			}
+		}
+		if got, want := rulesOf(t, s, RoleOperator), append(edited, aiDiagnoseRule()); !reflect.DeepEqual(got, want) {
+			t.Errorf("operator = %+v, want its edit plus the ai rule %+v", got, want)
+		}
+		if got := rulesOf(t, s, RoleAdmin); !reflect.DeepEqual(got, defaultRole(t, RoleAdmin).Rules) {
+			t.Errorf("admin = %+v, want untouched", got)
+		}
+		m := markers(t, s)
+		if len(m) != 1 || m[0].Detail != "granted ai: get, create to viewer, responder, operator" {
+			t.Errorf("markers = %+v, want one naming the three roles", m)
+		}
+	})
+
+	t.Run("MigrateAIGrant_LeavesCustomAndCoveringRoles", func(t *testing.T) {
+		s := newStore()
+		// A custom role holding a built-in name keeps its own rules, and a
+		// built-in whose rules already allow ai create is not given a second rule.
+		custom := []PermissionRule{{Resources: []string{ResourceServices}, Verbs: []string{VerbGet}}}
+		if err := s.CreateRole(ctx, &Role{Name: RoleViewer, Rules: custom}); err != nil {
+			t.Fatal(err)
+		}
+		preAI(t, s)
+		covering := []PermissionRule{{Resources: []string{ResourceAll}, Verbs: []string{VerbCreate}}}
+		if err := s.UpdateRole(ctx, &Role{Name: RoleResponder, Rules: covering}); err != nil {
+			t.Fatal(err)
+		}
+		migrate(t, s)
+
+		if got := rulesOf(t, s, RoleViewer); !reflect.DeepEqual(got, custom) {
+			t.Errorf("custom viewer = %+v, want %+v", got, custom)
+		}
+		if got := rulesOf(t, s, RoleResponder); !reflect.DeepEqual(got, covering) {
+			t.Errorf("responder = %+v, want %+v", got, covering)
+		}
+		if m := markers(t, s); len(m) != 1 || m[0].Detail != "granted ai: get, create to operator" {
+			t.Errorf("markers = %+v, want one naming operator", m)
+		}
+	})
+
+	t.Run("MigrateAIGrant_RunsOnceAndKeepsARemoval", func(t *testing.T) {
+		s := newStore()
+		preAI(t, s)
+		migrate(t, s)
+		migrate(t, s)
+		if got := rulesOf(t, s, RoleViewer); !reflect.DeepEqual(got, defaultRole(t, RoleViewer).Rules) {
+			t.Errorf("viewer after two runs = %+v, want the default once", got)
+		}
+		if m := markers(t, s); len(m) != 1 {
+			t.Errorf("got %d markers after two runs, want 1", len(m))
+		}
+
+		// An admin takes the grant back; later starts must not restore it.
+		withoutAI := []PermissionRule{defaultRole(t, RoleViewer).Rules[0]}
+		if err := s.UpdateRole(ctx, &Role{Name: RoleViewer, Rules: withoutAI}); err != nil {
+			t.Fatal(err)
+		}
+		migrate(t, s)
+		if got := rulesOf(t, s, RoleViewer); !reflect.DeepEqual(got, withoutAI) {
+			t.Errorf("viewer = %+v, want the admin's removal kept", got)
 		}
 	})
 

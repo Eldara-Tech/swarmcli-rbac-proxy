@@ -218,6 +218,17 @@ func (s *MemoryStore) ListAuditEntries(_ context.Context, limit int) ([]AuditEnt
 	return result, nil
 }
 
+func (s *MemoryStore) HasAuditEntry(_ context.Context, action AuditAction, resource string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.audit {
+		if e.Action == action && e.Resource == resource {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *MemoryStore) CreateRole(_ context.Context, r *Role) error {
 	if r.Name == "" {
 		return ErrRoleNameRequired

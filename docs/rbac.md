@@ -24,7 +24,7 @@ The resource vocabulary is:
 
 ```
 stacks, stack logs, services, nodes, networks, volumes,
-configs, secrets, exec, port-forward, swarm, system, roles, bindings
+configs, secrets, exec, port-forward, swarm, system, roles, bindings, ai
 ```
 
 The verbs are `get`, `list`, `create`, `update`, `delete` (and `*` for all).
@@ -43,10 +43,21 @@ added in a later release is seeded on the next start of an existing install,
 unless a custom role already has its name: that role keeps its own rules, and
 the proxy logs a warning at every start naming it.
 
+The `ai` grant below reached `viewer`, `responder` and `operator` after they
+were first seeded, so an existing install receives it once, on the first start
+of the release that added it. The proxy appends `ai: get, create` to each of
+those built-in roles that does not already allow `ai: create`, and records a
+`role.migrated` audit entry naming the roles it changed. That entry is also how
+it knows the grant is done: it never repeats it, so a grant you remove stays
+removed, and a store restored or migrated from a backup taken afterwards carries
+the entry with it.
+
 - **`viewer`** — read-only across the common Swarm resources. Cannot read
-  secrets, volumes, or configs; cannot exec, deploy, or mutate anything.
-- **`responder`** — everything `viewer` can read, plus `services: update`, and
-  nothing else. It is meant for the SwarmCLI mobile app, which enrols a phone
+  secrets, volumes, or configs; cannot exec, deploy, or mutate anything. May
+  ask the swarm's AI Diagnose relay about a service (`ai: create`), which sends
+  it nothing a viewer cannot already read.
+- **`responder`** — everything `viewer` can read, plus `services: update` and
+  the same AI Diagnose access, and nothing else. It is meant for the SwarmCLI mobile app, which enrols a phone
   as a user of its own, so that a lost phone does not carry a root-equivalent
   `operator` certificate. Because it may update services but not create them,
   [the update limit below](#updating-a-service-you-cannot-create) confines it
@@ -81,6 +92,7 @@ Verbs: **G**=get **L**=list **C**=create **U**=update **D**=delete, `*`=all.
 | swarm | — | — | — | * |
 | system (`_ping` / `version` / `info`, `GET /v1/license`) | GL | GL | GL | GL |
 | roles / bindings | — | — | — | * |
+| ai (AI Diagnose, `/v1/ai/*`) | GC | GC | GC | * |
 | containers (raw run) / unmapped (incl. `/events`) | — | — | — | * |
 
 ¹ Scale, restart and roll back only — see
@@ -92,6 +104,15 @@ users. It also covers `GET /v1/license`, the agent-manager's licence verdict
 that the mobile app polls; the proxy only routes it, and the agent-manager
 decides. `/events` is **not** part of `system` — it streams cluster-wide resource
 lifecycle (including secret and config names) and is therefore admin-only.
+
+`ai` covers the agent-manager's AI Diagnose routes, which it passes to the AI
+relay an admin set up in the swarm. `POST /v1/ai/chat` asks the configured model
+why a service is unhealthy (`ai: create`) and `GET /v1/ai/status` reads which
+endpoint and model it uses (`ai: get`). `POST /v1/ai/test` checks a candidate
+endpoint during setup (`ai: update`) and is admin-only by default, because it
+makes the relay call whatever URL it is given. None of the three changes
+anything in the swarm. Any other method or path under `/v1/ai` is unmapped. A
+successful diagnosis or test is audited; see [Auditing](#auditing).
 
 ### How stacks are authorized
 
@@ -240,16 +261,24 @@ The complete action vocabulary, which is what you need when writing a SIEM rule:
 | Users | `user.created`, `user.updated` (enable/disable/role change), `user.deleted` |
 | Credentials | `cert.issued`, `onboard.completed`, `token.regenerated` |
 | Denials | `rbac.denied` (policy engine), `guard.blocked` (protected-stack guard, volume denials included) |
-| RBAC management | `role.created`, `role.updated`, `role.deleted`, `binding.created`, `binding.deleted` |
+| RBAC management | `role.created`, `role.updated`, `role.deleted`, `binding.created`, `binding.deleted`, `role.migrated` (a one-time change the proxy made to the built-in roles on upgrade; the resource names the migration) |
 | Volumes | `volume.created`, `volume.deleted`, `volume.file.deleted`, `volume.file.renamed`, `volume.file.uploaded`, `volume.pruned` |
+| AI Diagnose | `ai.diagnosed` (a `POST /v1/ai/chat` answered with 2xx), `ai.tested` (a `POST /v1/ai/test` answered with 2xx) |
 | Backup | `backup.exported`, `backup.restored`, `db.migrated` (a completed `swcproxy migrate`, recorded on the destination store) |
 
 Volume actions are recorded on **success**; a volume denial appears as
 `guard.blocked` like every other guarded operation.
 
+AI Diagnose actions are recorded on **success** too, with the caller as actor
+and resource `ai:chat` or `ai:test`. A diagnosis sends a service's logs and spec
+to a model, so the record says who asked and when, never what was sent or
+answered. A call the relay could not complete is not recorded, and a denied one
+is `rbac.denied`.
+
 Each entry records id, timestamp, actor, action, resource (`type:id`), status
 (`success` / `denied`), detail and source IP. The actor is a username, or one of
-`cli`, `internal` (triggered via the internal listener) or `anonymous`.
+`cli`, `internal` (triggered via the internal listener), `system` (the proxy
+itself, at startup) or `anonymous`.
 
 Authentication events — mTLS success and failure — are logged to stdout only and
 are **not** persisted to the audit table, so do not build an authentication alert

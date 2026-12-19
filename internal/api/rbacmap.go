@@ -89,6 +89,17 @@ func classifyRequest(method, path string) (rbacRoute, bool) {
 		// clients that never cross it otherwise. Part of the handshake, so
 		// every role may ask; the proxy routes it and decides nothing.
 		return rbacRoute{resource: store.ResourceSystem, verb: store.VerbGet}, true
+	// AI Diagnose: the agent-manager forwards these to the swarm's AI relay.
+	// Asking about a service is create; setting the relay up or testing an
+	// endpoint is update, which no built-in role but admin holds, because a
+	// test makes the relay call whatever URL it is given. Any other method or
+	// path under /v1/ai falls through to unmapped.
+	case method == http.MethodPost && path == "/v1/ai/chat":
+		return rbacRoute{resource: store.ResourceAI, verb: store.VerbCreate}, true
+	case method == http.MethodPost && path == "/v1/ai/test":
+		return rbacRoute{resource: store.ResourceAI, verb: store.VerbUpdate}, true
+	case method == http.MethodGet && path == "/v1/ai/status":
+		return rbacRoute{resource: store.ResourceAI, verb: store.VerbGet}, true
 	}
 	if strings.HasPrefix(path, "/v1/") {
 		return rbacRoute{}, false // unknown agent path

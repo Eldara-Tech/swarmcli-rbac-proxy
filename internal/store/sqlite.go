@@ -433,6 +433,14 @@ func (s *SQLiteStore) ListAuditEntries(ctx context.Context, limit int) ([]AuditE
 	return entries, nil
 }
 
+func (s *SQLiteStore) HasAuditEntry(ctx context.Context, action AuditAction, resource string) (bool, error) {
+	var found bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM audit_log WHERE action = ? AND resource = ?)`,
+		string(action), resource).Scan(&found)
+	return found, err
+}
+
 func (s *SQLiteStore) CreateRole(ctx context.Context, r *Role) error {
 	if r.Name == "" {
 		return ErrRoleNameRequired

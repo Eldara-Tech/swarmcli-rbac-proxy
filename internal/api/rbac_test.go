@@ -20,6 +20,14 @@ import (
 // the request body, while update/delete targets resolve as unlabeled.
 func newRBACEnv(t *testing.T) *RBACMiddleware {
 	t.Helper()
+	guard := NewResourceGuard("", "", nil) // no protected stack, no socket
+	return NewRBACMiddleware(seededRBACStore(t), nil, guard)
+}
+
+// seededRBACStore is newRBACEnv's store: the built-in roles and one bound user
+// per role.
+func seededRBACStore(t *testing.T) *store.MemoryStore {
+	t.Helper()
 	ctx := context.Background()
 	s := store.NewMemoryStore()
 	if err := store.SeedDefaultRoles(ctx, s); err != nil {
@@ -33,8 +41,7 @@ func newRBACEnv(t *testing.T) *RBACMiddleware {
 			t.Fatal(err)
 		}
 	}
-	guard := NewResourceGuard("", "", nil) // no protected stack, no socket
-	return NewRBACMiddleware(s, nil, guard)
+	return s
 }
 
 // call runs a request as the given user through the middleware and returns the
@@ -81,6 +88,13 @@ func TestRBACMatrix(t *testing.T) {
 		{"system info", "GET", "/info", "", allow, allow, allow, allow},
 		{"ping", "GET", "/_ping", "", allow, allow, allow, allow},
 		{"licence verdict (agent)", "GET", "/v1/license", "", allow, allow, allow, allow},
+
+		// AI Diagnose: every role may ask and read where it points; only admin
+		// may set it up or test an endpoint.
+		{"ai chat", "POST", "/v1/ai/chat", "{}", allow, allow, allow, allow},
+		{"ai status", "GET", "/v1/ai/status", "", allow, allow, allow, allow},
+		{"ai test", "POST", "/v1/ai/test", "{}", deny, deny, deny, allow},
+		{"ai unknown path", "POST", "/v1/ai/setup", "{}", deny, deny, deny, allow},
 
 		// Standalone (unlabeled) mutations.
 		{"standalone service create", "POST", "/services/create", "{}", deny, deny, allow, allow},
@@ -165,5 +179,67 @@ func TestRBACDisabledWhenStoreNil(t *testing.T) {
 	h.ServeHTTP(rr, r)
 	if rr.Code != http.StatusTeapot {
 		t.Fatalf("nil store should disable RBAC (passthrough), got %d", rr.Code)
+	}
+}
+
+// TestRBACAuditsSuccessfulAICalls: a diagnosis or an endpoint test that the
+// upstream answered with 2xx is recorded with the caller as actor and nothing
+// of what was sent or answered; a failed or denied one, and a status read, are
+// not recorded as a success.
+func TestRBACAuditsSuccessfulAICalls(t *testing.T) {
+	const sent, answered = "log line with a password", "the model's answer"
+	cases := []struct {
+		name, user, method, path string
+		upstream                 int
+		want                     store.AuditAction // "" = no ai.* entry
+		wantResource             string
+	}{
+		{"diagnosis succeeded", "v", "POST", "/v1/ai/chat", http.StatusOK, store.AuditAIDiagnosed, "ai:chat"},
+		{"test succeeded", "a", "POST", "/v1/ai/test", http.StatusOK, store.AuditAITested, "ai:test"},
+		{"diagnosis failed upstream", "v", "POST", "/v1/ai/chat", http.StatusBadGateway, "", ""},
+		{"relay not configured", "o", "POST", "/v1/ai/chat", http.StatusServiceUnavailable, "", ""},
+		{"test failed upstream", "a", "POST", "/v1/ai/test", http.StatusBadGateway, "", ""},
+		{"test denied to viewer", "v", "POST", "/v1/ai/test", http.StatusOK, "", ""},
+		{"status read", "v", "GET", "/v1/ai/status", http.StatusOK, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := seededRBACStore(t)
+			mw := NewRBACMiddleware(s, s, NewResourceGuard("", "", nil))
+			next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.upstream)
+				_, _ = w.Write([]byte(answered))
+			})
+			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(sent))
+			r = r.WithContext(context.WithValue(r.Context(), ContextKeyUser, &store.User{Username: tc.user}))
+			mw.Wrap(next).ServeHTTP(httptest.NewRecorder(), r)
+
+			entries, err := s.ListAuditEntries(context.Background(), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ai []store.AuditEntry
+			for _, e := range entries {
+				if strings.HasPrefix(string(e.Action), "ai.") {
+					ai = append(ai, e)
+				}
+				if strings.Contains(e.Detail+e.Resource, sent) || strings.Contains(e.Detail+e.Resource, answered) {
+					t.Errorf("entry %+v carries body content", e)
+				}
+			}
+			if tc.want == "" {
+				if len(ai) != 0 {
+					t.Errorf("recorded %+v, want no ai.* entry", ai)
+				}
+				return
+			}
+			if len(ai) != 1 {
+				t.Fatalf("recorded %+v, want one %s", ai, tc.want)
+			}
+			e := ai[0]
+			if e.Action != tc.want || e.Actor != tc.user || e.Resource != tc.wantResource || e.Status != "success" || e.Detail != "" {
+				t.Errorf("entry = %+v, want %s by %s on %s, success, no detail", e, tc.want, tc.user, tc.wantResource)
+			}
+		})
 	}
 }

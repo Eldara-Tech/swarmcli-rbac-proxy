@@ -99,8 +99,33 @@ func (m *RBACMiddleware) Wrap(next http.Handler) http.Handler {
 			}
 			r = withoutAPIVersion(r)
 		}
+		if action, resource := aiAuditAction(route); action != "" {
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			if rec.status >= 200 && rec.status < 300 {
+				recordAudit(m.audit, r, action, resource, "success", "")
+			}
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// aiAuditAction names the audit action of a successful AI Diagnose call: asking
+// the swarm's model about a service, or testing an endpoint during setup. A
+// diagnosis sends a service's logs to a model, so who asked is worth a record;
+// what was sent and answered stays out of it. Other routes record nothing here.
+func aiAuditAction(route rbacRoute) (store.AuditAction, string) {
+	if route.resource != store.ResourceAI {
+		return "", ""
+	}
+	switch route.verb {
+	case store.VerbCreate:
+		return store.AuditAIDiagnosed, "ai:chat"
+	case store.VerbUpdate:
+		return store.AuditAITested, "ai:test"
+	}
+	return "", ""
 }
 
 func isMutatingVerb(verb string) bool {

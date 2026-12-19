@@ -477,6 +477,35 @@ func testAuditStoreContract(t *testing.T, newStore func() AuditStore) {
 		}
 	})
 
+	t.Run("HasAuditEntry_MatchesActionAndResource", func(t *testing.T) {
+		s := newStore()
+		ctx := context.Background()
+
+		has := func(a AuditAction, res string) bool {
+			t.Helper()
+			ok, err := s.HasAuditEntry(ctx, a, res)
+			if err != nil {
+				t.Fatalf("HasAuditEntry: %v", err)
+			}
+			return ok
+		}
+		if has(AuditRoleMigrated, "migration:x") {
+			t.Fatal("empty log has an entry")
+		}
+		if err := s.RecordAudit(ctx, &AuditEntry{Actor: "system", Action: AuditRoleMigrated, Resource: "migration:x", Status: "success"}); err != nil {
+			t.Fatal(err)
+		}
+		if !has(AuditRoleMigrated, "migration:x") {
+			t.Error("recorded entry not found")
+		}
+		if has(AuditRoleMigrated, "migration:y") {
+			t.Error("matched another resource")
+		}
+		if has(AuditRoleUpdated, "migration:x") {
+			t.Error("matched another action")
+		}
+	})
+
 	t.Run("ListLimit", func(t *testing.T) {
 		s := newStore()
 		ctx := context.Background()

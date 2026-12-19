@@ -56,6 +56,9 @@ const (
 	AuditRoleDeleted    AuditAction = "role.deleted"
 	AuditBindingCreated AuditAction = "binding.created"
 	AuditBindingDeleted AuditAction = "binding.deleted"
+	// AuditRoleMigrated marks a one-time change the proxy itself made to the
+	// built-in roles on upgrade; its resource names the migration.
+	AuditRoleMigrated AuditAction = "role.migrated"
 	// Volume management mutations (recorded on success; denials use
 	// AuditGuardBlocked like every other guarded operation).
 	AuditVolumeCreated      AuditAction = "volume.created"
@@ -64,6 +67,10 @@ const (
 	AuditVolumeFileRenamed  AuditAction = "volume.file.renamed"
 	AuditVolumeFileUploaded AuditAction = "volume.file.uploaded"
 	AuditVolumePruned       AuditAction = "volume.pruned"
+	// AI Diagnose calls (recorded on success; denials are AuditRBACDenied).
+	// The record names who asked, never what was sent or answered.
+	AuditAIDiagnosed AuditAction = "ai.diagnosed"
+	AuditAITested    AuditAction = "ai.tested"
 	// Logical backup/restore (recorded on success).
 	AuditBackupExported AuditAction = "backup.exported"
 	AuditBackupRestored AuditAction = "backup.restored"
@@ -88,6 +95,8 @@ type AuditEntry struct {
 type AuditStore interface {
 	RecordAudit(ctx context.Context, e *AuditEntry) error
 	ListAuditEntries(ctx context.Context, limit int) ([]AuditEntry, error)
+	// HasAuditEntry reports whether any entry carries both action and resource.
+	HasAuditEntry(ctx context.Context, action AuditAction, resource string) (bool, error)
 }
 
 // BackupData is the complete logical state captured by a backup: users (with

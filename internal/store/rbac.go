@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -103,6 +104,10 @@ const (
 	ResourceSystem      = "system"
 	ResourceRoles       = "roles"
 	ResourceBindings    = "bindings"
+	// ResourceAI gates the agent-manager's AI Diagnose routes: create asks the
+	// swarm's configured model about a service, update sets that model up or
+	// tests it, get reads where it points. None of them changes the swarm.
+	ResourceAI = "ai"
 )
 
 // Canonical verbs.
@@ -123,6 +128,14 @@ const (
 	RoleAdmin     = "admin"
 )
 
+// aiDiagnoseRule lets a role ask the swarm's AI relay about a service and read
+// where it points, but not set it up. A diagnosis sends what the role can
+// already read, so every non-admin built-in role has it; MigrateAIGrant appends
+// the same rule to roles seeded before it existed.
+func aiDiagnoseRule() PermissionRule {
+	return PermissionRule{Resources: []string{ResourceAI}, Verbs: []string{VerbGet, VerbCreate}}
+}
+
 // DefaultRoles returns the four built-in roles. Their rules encode the agreed
 // permission matrix; they are seeded idempotently and never overwritten once
 // present (an admin may customise them). See the proxy CLAUDE.md for the matrix.
@@ -137,6 +150,7 @@ func DefaultRoles() []Role {
 					ResourceStacks, ResourceStackLogs, ResourceServices,
 					ResourceNodes, ResourceNetworks, ResourceSystem,
 				}, Verbs: readVerbs},
+				aiDiagnoseRule(),
 			},
 		},
 		{
@@ -152,6 +166,7 @@ func DefaultRoles() []Role {
 				// (internal/api) confines to scale, restart and rollback. Granting
 				// create on services or stacks would lift that limit.
 				{Resources: []string{ResourceServices}, Verbs: []string{VerbUpdate}},
+				aiDiagnoseRule(),
 			},
 		},
 		{
@@ -169,6 +184,7 @@ func DefaultRoles() []Role {
 				// Interactive access to non-infra workloads (the protected-stack
 				// ExecGuard still gates the infra stack on top of this).
 				{Resources: []string{ResourceExec, ResourcePortForward}, Verbs: []string{VerbCreate}},
+				aiDiagnoseRule(),
 			},
 		},
 		{
@@ -297,6 +313,53 @@ func ShadowedBuiltins(ctx context.Context, rs RBACStore) ([]string, error) {
 		}
 	}
 	return shadowed, nil
+}
+
+// aiGrantMigration is the audit resource of MigrateAIGrant's one run.
+const aiGrantMigration = "migration:ai-grant"
+
+// MigrateAIGrant gives the built-in viewer, responder and operator roles of a
+// store seeded before ResourceAI existed the aiDiagnoseRule their defaults now
+// carry, once per store. Seeding never touches an existing role, so without it
+// an upgraded install would let only admins diagnose.
+//
+// Its audit entry is both the record that the proxy changed those roles and the
+// marker that it has: the marker travels with the roles through backup, restore
+// and `swcproxy migrate`, so a copied store is not granted twice, and an admin
+// who removes the rule afterwards keeps it removed. It is a row, not a table,
+// so it needs no schema change. A role that already allows ai create, and a
+// custom role holding a built-in name, are left as they are.
+func MigrateAIGrant(ctx context.Context, rs RBACStore, as AuditStore) error {
+	done, err := as.HasAuditEntry(ctx, AuditRoleMigrated, aiGrantMigration)
+	if err != nil || done {
+		return err
+	}
+	var granted []string
+	for _, name := range []string{RoleViewer, RoleResponder, RoleOperator} {
+		r, err := rs.GetRole(ctx, name)
+		if errors.Is(err, ErrRoleNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !r.Builtin || (&EffectivePermissions{Rules: r.Rules}).Allows([]string{ResourceAI}, VerbCreate) {
+			continue
+		}
+		r.Rules = append(r.Rules, aiDiagnoseRule())
+		if err := rs.UpdateRole(ctx, r); err != nil {
+			return err
+		}
+		granted = append(granted, name)
+	}
+	detail := "no built-in role needed ai: get, create"
+	if len(granted) > 0 {
+		detail = "granted ai: get, create to " + strings.Join(granted, ", ")
+	}
+	return as.RecordAudit(ctx, &AuditEntry{
+		Actor: "system", Action: AuditRoleMigrated, Resource: aiGrantMigration,
+		Status: "success", Detail: detail,
+	})
 }
 
 // MigrateLegacyRoles creates a role binding for every user that has none yet,
