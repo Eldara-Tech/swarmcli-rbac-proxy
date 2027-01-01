@@ -26,7 +26,7 @@ RUN export CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} && \
       -X swarm-rbac-proxy/internal/version.Date=${DATE}" \
       -o /swcproxy ./cmd/swcproxy
 
-FROM alpine:3.24
+FROM alpine:3.25
 COPY --from=build /proxy /proxy
 COPY --from=build /swcproxy /usr/local/bin/swcproxy
 COPY welcome.sh /etc/profile.d/welcome.sh
